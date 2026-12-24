@@ -1,7 +1,7 @@
 import os
 import json
 import logging
-from copy import deepcopy
+from collections import Counter
 
 from tokenizers import Tokenizer
 
@@ -124,12 +124,12 @@ class ContextManager:
         except Exception as error:
 
             raise RuntimeError(
-                "Could not initialize the Qwen3 tokenizer. "
+                "Could not initialize the Qwen tokenizer. "
                 f"Original error: {error}"
             ) from error
 
         logger.info(
-            "Qwen3 tokenizer initialized successfully."
+            "Qwen tokenizer initialized successfully."
         )
 
         logger.info(
@@ -158,26 +158,6 @@ class ContextManager:
 
         return len(
             self.tokenizer.encode(text).ids
-        )
-
-    def truncate_text(self, text, max_tokens):
-
-        if not text or max_tokens <= 0:
-            return ""
-
-        encoding = self.tokenizer.encode(text)
-        token_ids = encoding.ids
-
-        if len(token_ids) <= max_tokens:
-            return text
-
-        truncated = self.tokenizer.decode(
-            token_ids[:max_tokens]
-        )
-
-        return (
-            truncated.rstrip()
-            + "\n\n[Text truncated to fit the context budget.]"
         )
 
     # =========================================
@@ -364,292 +344,45 @@ class ContextManager:
         return messages
 
     # =========================================
-    # TOOL RESULT FITTING
+    # EVIDENCE FITTING
     # =========================================
 
-    def fit_tool_result(
-        self,
-        messages,
-        tool_call_id,
-        result,
-        tools
-    ):
+    def fit_passages(self, passages, render, build_messages):
 
-        result = deepcopy(result)
+        """Drop the lowest-ranked whole passages until the request fits.
 
-        def serialize(candidate):
+        A source keeps its last passage until every source is down to one.
+        Returns the passages that remain, which may be none.
+        """
 
-            return json.dumps(
-                candidate,
-                ensure_ascii=False
-            )
+        kept = sorted(passages, key=lambda item: item["rank"])
 
-        def fits(candidate):
+        while kept:
 
-            candidate_content = serialize(candidate)
+            text = render(kept)
 
-            existing_research_tokens = sum(
-                self.count_tokens(
-                    message.get("content", "")
-                )
-                for message in messages
-                if message.get("role") == "tool"
-            )
-
-            research_tokens = (
-                existing_research_tokens
-                + self.count_tokens(candidate_content)
-            )
-
-            if research_tokens > self.research_budget:
-                return False
-
-            candidate_message = {
-                "role": "tool",
-                "tool_call_id": tool_call_id,
-                "content": candidate_content
-            }
-
-            total = self.count_request(
-                messages + [candidate_message],
-                tools
-            )
-
-            return total <= self.max_input_tokens
-
-        # First attempt: complete research result.
-
-        if fits(result):
-
-            logger.info(
-                "[CONTEXT] Full tool result fits."
-            )
-
-            return serialize(result)
-
-        logger.warning(
-            "[CONTEXT] Reducing tool result to fit context."
-        )
-
-        # =====================================
-        # STRUCTURED EXTRACTED SOURCES
-        # =====================================
-
-        extracted = result.get("extracted_sources")
-
-        if isinstance(extracted, list) and extracted:
-
-            def candidate_with_page_limit(page_limit):
-
-                candidate = deepcopy(result)
-
-                for source in candidate["extracted_sources"]:
-
-                    original = source.get("content", "")
-
-                    if not original:
-                        continue
-
-                    token_ids = self.tokenizer.encode(
-                        original
-                    ).ids
-
-                    if len(token_ids) > page_limit:
-
-                        source["content"] = (
-                            self.tokenizer.decode(
-                                token_ids[:page_limit]
-                            ).rstrip()
-                        )
-
-                        source["context_truncated"] = True
-
-                        source["content"] += (
-                            "\n\n[Article content shortened "
-                            "to fit the model's context budget.]"
-                        )
-
-                    else:
-
-                        source["context_truncated"] = False
-
-                return candidate
-
-            all_lengths = [
-                self.count_tokens(
-                    source.get("content", "")
-                )
-                for source in extracted
-            ]
-
-            low = 0
-            high = max(all_lengths, default=0)
-
-            best = None
-
-            while low <= high:
-
-                middle = (low + high) // 2
-
-                candidate = candidate_with_page_limit(
-                    middle
-                )
-
-                if fits(candidate):
-
-                    best = candidate
-                    low = middle + 1
-
-                else:
-
-                    high = middle - 1
-
-            if best is not None:
-
-                logger.info(
-                    "[CONTEXT] Structured extraction reduced "
-                    "to fit the context budget."
-                )
-
-                return serialize(best)
-
-            # Keep bibliographical metadata if article text
-            # cannot fit at all.
-
-            candidate = deepcopy(result)
-
-            for source in candidate["extracted_sources"]:
-
-                source["content"] = ""
-                source["context_truncated"] = True
-                source["content_omitted"] = True
-
-            candidate["context_warning"] = (
-                "Article text was omitted because the remaining "
-                "context budget was insufficient."
-            )
-
-            if fits(candidate):
-                return serialize(candidate)
-
-        # =====================================
-        # DIRECT WEBPAGE EXTRACTION
-        # =====================================
-
-        original_content = result.get("content")
-
-        if isinstance(original_content, str) and original_content:
-
-            token_ids = self.tokenizer.encode(
-                original_content
-            ).ids
-
-            low = 0
-            high = len(token_ids)
-
-            best = None
-
-            marker = (
-                "\n\n[Article content shortened "
-                "to fit the context budget.]"
-            )
-
-            while low <= high:
-
-                middle = (low + high) // 2
-
-                candidate = deepcopy(result)
-
-                shortened = self.tokenizer.decode(
-                    token_ids[:middle]
-                )
-
-                candidate["content"] = shortened
-
-                if middle < len(token_ids):
-
-                    candidate["content"] += marker
-                    candidate["truncated"] = True
-                    candidate["context_truncated"] = True
-
-                if fits(candidate):
-
-                    best = candidate
-                    low = middle + 1
-
-                else:
-
-                    high = middle - 1
-
-            if best is not None:
-                return serialize(best)
-
-        # =====================================
-        # SEARCH-ONLY SNIPPETS
-        # =====================================
-
-        for snippet_limit in (300, 150, 75, 20, 0):
-
-            candidate = deepcopy(result)
-
-            for key in (
-                "search_only_sources",
-                "results"
+            if (
+                self.count_tokens(text) <= self.research_budget
+                and self.count_request(build_messages(text))
+                <= self.max_input_tokens
             ):
+                break
 
-                for source in candidate.get(key, []):
+            counts = Counter(item["source_id"] for item in kept)
 
-                    if isinstance(source.get("snippet"), str):
+            removable = [
+                item for item in kept
+                if counts[item["source_id"]] > 1
+            ] or kept
 
-                        source["snippet"] = (
-                            source["snippet"][:snippet_limit]
-                        )
+            kept.remove(removable[-1])
 
-            while True:
+        if len(kept) < len(passages):
 
-                if fits(candidate):
+            logger.warning(
+                "[CONTEXT] Dropped %s of %s passages to fit.",
+                len(passages) - len(kept),
+                len(passages)
+            )
 
-                    logger.info(
-                        "[CONTEXT] Search metadata fitted."
-                    )
-
-                    return serialize(candidate)
-
-                search_sources = candidate.get(
-                    "search_only_sources",
-                    []
-                )
-
-                if not search_sources:
-                    break
-
-                search_sources.pop()
-
-        # =====================================
-        # METADATA-ONLY FALLBACK
-        # =====================================
-
-        candidate = deepcopy(result)
-
-        if isinstance(candidate.get("extracted_sources"), list):
-
-            for source in candidate["extracted_sources"]:
-
-                source["content"] = ""
-                source["content_omitted"] = True
-                source["context_truncated"] = True
-
-        if isinstance(candidate.get("content"), str):
-            candidate["content"] = ""
-
-        candidate["context_warning"] = (
-            "Research content could not fit into the remaining "
-            "context. Only available metadata was retained."
-        )
-
-        if fits(candidate):
-            return serialize(candidate)
-
-        raise ContextWindowError(
-            "Insufficient context capacity for the research result."
-        )
+        return kept
