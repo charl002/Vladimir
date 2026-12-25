@@ -146,6 +146,18 @@ class CitationTests(unittest.TestCase):
         self.assertEqual(missing("- It ended with the October Crisis in 1970 [S1-P001]"), ["October Crisis", "1970"])
         self.assertEqual(missing("- The October Crisis, without a citation"), [])
 
+    def test_language(self):
+        self.assertTrue(ev.is_french("Selon Lénine, pourquoi l'État dépérit-il ?"))
+        self.assertTrue(ev.is_french("D'où vient la plus-value ?"))
+        self.assertFalse(ev.is_french("What do La Presse and Le Devoir say about strikes?"))
+        evidence = [passage(1, "The Paris Commune of 1871 smashed the state machine.")]
+        line = "- Selon lui, la leçon est celle de la Commune de Paris [S1-P001]"
+        self.assertEqual(ev.unsupported_details(line, [source()], evidence), [])
+        line = "- L'écriture de L'État est dans la clandestinité [S1-P001]"
+        self.assertEqual(ev.unsupported_details(line, [source()], evidence), [])
+        line = "- Selon lui, la leçon est celle de la Crise de Octobre [S1-P001]"
+        self.assertEqual(ev.unsupported_details(line, [source()], evidence), ["Crise de Octobre"])
+
     def test_organization_claims(self):
         claim = "The RCP argues that workers led."
         self.assertEqual(ev.unsupported_organization_claims(claim, [source()]), [claim])

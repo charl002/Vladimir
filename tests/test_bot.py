@@ -3,7 +3,7 @@ import os
 import tempfile
 import unittest
 from types import SimpleNamespace as NS
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 os.environ.setdefault("DISCORD_TOKEN", "test")
 
@@ -50,6 +50,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         for target, value in {
             "DB_FILE": os.path.join(folder.name, "test.db"),
             "web_search": fake_search, "read_webpage": fake_read,
+            "library_titles": lambda: [], "search_library": lambda *a, **k: ([], 0.0),
         }.items():
             patcher = patch.object(bot, target, value)
             patcher.start()
@@ -132,6 +133,61 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             completion(calls=[("read_webpage", {"url": "https://marxist.ca/articles/2"})]),
             completion("x"))
         self.assertEqual([s["source_id"] for s in sources if s["content"]], ["S3"])
+
+    async def ask_library(self, prompt, similarity, tool="search_library"):
+        metadata = {"title": "Capital", "author": "Karl Marx", "original_date": "1867",
+                    "publication": "", "category": "Historical theoretical text", "url": ""}
+        found = [{"document_id": 5, "position": n, "section": "Profit", "page": f"p. {n}", "total": 90,
+                  "text": f"Surplus value passage number {n} on unpaid labour.", "path": "capital.pdf",
+                  "metadata": metadata} for n in (12, 3)]
+        with patch.object(bot, "library_titles", lambda: [("capital.pdf", metadata, 90)]), \
+                patch.object(bot, "library_covers", AsyncMock(return_value=False)), \
+                patch.object(bot, "search_library", lambda *a, **k: (found, similarity)):
+            answer, sources, _ = await self.ask(
+                prompt, completion(calls=[(tool, {"query": "surplus value"})]),
+                completion("Profit is unpaid labour [S1-P012]."))
+        return answer, [("web" if s["url"] else "book") for s in sources if s["status"] == "retrieved"]
+
+    async def test_clear_library_match_does_not_depend_on_the_model(self):
+        metadata = {"title": "Capital", "author": "", "original_date": "", "publication": "",
+                    "category": "Unclassified", "url": ""}
+        found = [{"document_id": 1, "position": 1, "section": "", "page": None, "total": 1,
+                  "text": "Profit is unpaid labour.", "path": "c.epub", "metadata": metadata}]
+        with patch.object(bot, "library_titles", lambda: [("c.epub", metadata, 1)]), \
+                patch.object(bot, "search_library", lambda *a, **k: (found, 0.7)):
+            _, _, passages = await self.ask("Where does profit come from?", completion("Labour [S1-P001]."))
+            self.assertEqual(len(passages), 1)
+            self.assertNotIn("tools", self.requests[0])
+            for prompt, history in (
+                ("Translate this: profit is unpaid labour", ()),
+                ("And what about Engels?", [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}]),
+            ):
+                _, _, passages = await self.ask(prompt, completion("Fine."), history=history)
+                self.assertEqual(passages, [])
+
+    async def test_quotation_from_memory_is_flagged(self):
+        answer, _, _ = await self.ask("Hi", completion('Lenin wrote: *"The state will vanish all by itself one day."*'))
+        self.assertIn("Quotation from memory", answer)
+
+    async def test_library_answers_without_the_web(self):
+        answer, used = await self.ask_library("Where does profit come from?", 0.7)
+        self.assertEqual(used, ["book"])
+        self.assertIn("Capital (library: capital.pdf)", answer)
+        self.assertIn("Cited: S1-P012 p. 12 (Profit)", answer)
+        self.assertIn("- Capital (Karl Marx)", self.requests[0]["messages"][0]["content"])
+        self.assertEqual(self.requests[0]["tools"][0]["function"]["name"], "search_library")
+
+    async def test_library_is_tried_even_when_the_model_asks_for_the_web(self):
+        self.assertEqual((await self.ask_library("Where does profit come from?", 0.7, "web_search"))[1], ["book"])
+
+    async def test_weak_library_match_adds_or_uses_the_web(self):
+        both = (await self.ask_library("Quebec workers struggle", 0.54))[1]
+        self.assertEqual(sorted(set(both)), ["book", "web"])
+        self.assertEqual(set((await self.ask_library("Quebec workers struggle", 0.3))[1]), {"web"})
+
+    async def test_explicit_requests_are_respected(self):
+        self.assertEqual(set((await self.ask_library("Quebec workers struggle on marxist.ca", 0.9))[1]), {"web"})
+        self.assertEqual((await self.ask_library("What do my books say about bread?", 0.2))[1], ["book"])
 
     async def test_small_context_drops_whole_passages(self):
         with patch.object(bot.context_manager, "research_budget", 150):

@@ -128,7 +128,13 @@ def identify_original_date(url, content):
         re.IGNORECASE,
     )
     if match:
-        return match.group(1).strip()
+        # Archive pages run several notes together on one line.
+        date = re.split(
+            r";|\s*\b(?:Source|Transcri\w+|Online Version|Translat\w+)\b",
+            match.group(1),
+        )[0].strip(" .,")
+        if date:
+            return date
 
     if _matches_host(_host(url), {"marxists.org"}):
         match = re.search(r"/works/(1[89]\d\d)/", urlsplit(url).path)
@@ -192,6 +198,12 @@ def date_label(source):
     return "; ".join(parts) or "not identified"
 
 
+def source_link(source):
+    if source.get("url"):
+        return f"[{source['title']}]({source['url']})"
+    return f"{source['title']} (library: {source['file']})"
+
+
 def category_label(source):
     category = source.get("category", UNCLASSIFIED)
     note = CATEGORY_NOTES.get(category)
@@ -229,8 +241,9 @@ def render_evidence(sources, passages):
             if passage["position"] > previous + 1:
                 lines.append("(passages omitted)")
             section = passage["section"] or "not identified"
+            page = f" ({passage['page']})" if passage.get("page") else ""
             lines.append(
-                f"\n[{passage['passage_id']}] Section: {section}\n{passage['text']}"
+                f"\n[{passage['passage_id']}]{page} Section: {section}\n{passage['text']}"
             )
             previous = passage["position"]
         if previous < chosen[-1]["total"]:
@@ -322,6 +335,20 @@ def _fold(text):
     return re.sub(r"'s\b", "", text)
 
 
+FRENCH_WORDS = re.compile(
+    r"\b(?:le|la|les|des|du|une|est|sont|dans|pour|que|qui|quel(?:le)?s?|pourquoi|"
+    r"comment|selon|avec|sur|et|aux?|ce(?:tte)?|il|elle)\b|\b[ldnsq]['’]", re.IGNORECASE)
+
+ENGLISH_WORDS = re.compile(
+    r"\b(?:the|and|of|to|in|is|are|was|were|do|does|did|what|which|who|why|how|"
+    r"about|with|that|this|for|by)\b", re.IGNORECASE)
+
+
+def is_french(text):
+    french = len(FRENCH_WORDS.findall(text or ""))
+    return french >= 2 and french > len(ENGLISH_WORDS.findall(text or ""))
+
+
 def unsupported_details(answer, sources, passages, prompt=""):
     """Names and years in cited lines that appear nowhere in the evidence.
 
@@ -337,6 +364,7 @@ def unsupported_details(answer, sources, passages, prompt=""):
         for source in sources
     ]
     known = _fold("\n".join(known))
+    translated = is_french(answer) and not all(is_french(p["text"]) for p in passages)
 
     missing = []
     for line in (answer or "").splitlines():
@@ -348,6 +376,14 @@ def unsupported_details(answer, sources, passages, prompt=""):
                 continue
             # "Jean Lesage's Liberal Party" is two names, not one.
             parts = re.split(r"['’]s\s+", detail)
+            if translated and not detail.isdigit():
+                # "Commune de Paris" is the "Paris Commune" of an English text.
+                parts = [
+                    word for word in re.findall(r"\w+", detail)
+                    if len(word) > 3 and word[0].isupper()
+                ]
+                if len(parts) < 2:
+                    continue
             if not all(_fold(part) in known for part in parts):
                 missing.append(detail)
     return list(dict.fromkeys(missing))

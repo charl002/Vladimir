@@ -75,6 +75,9 @@ def _split_long_text(text, max_chars):
         if not sentence:
             continue
         if len(sentence) > max_chars:
+            if current:
+                pieces.append(current)
+                current = ""
             words = sentence.split()
             word_piece = ""
             for word in words:
@@ -85,9 +88,6 @@ def _split_long_text(text, max_chars):
                 else:
                     word_piece = candidate
             if word_piece:
-                if current:
-                    pieces.append(current)
-                    current = ""
                 pieces.append(word_piece)
             continue
 
@@ -267,18 +267,10 @@ def _is_evidence(text):
     return len(_tokens(text)) >= MIN_PASSAGE_TERMS
 
 
-def retrieve_relevant_passages(
-    sources,
-    query,
-    token_counter,
-    max_tokens=4000,
-    max_passages=16,
-    max_chars_per_passage=1400
-):
-    """Select query-relevant passages across extracted sources.
+def rank_passages(sources, query, max_chars_per_passage=1400):
+    """Split extracted sources into passages and rank them with BM25.
 
-    The complete extracted text stays in Python while BM25 ranks it. Returns
-    structured passages, most relevant first; "rank" is what trimming uses.
+    Returns (ranked passages, number of passages, query terms).
     """
     all_passages = []
 
@@ -293,6 +285,7 @@ def retrieve_relevant_passages(
             passage["position"] = position
             passage["total"] = len(passages)
             passage["source_truncated"] = bool(source.get("truncated"))
+            passage["section"] = passage["heading"]
         all_passages.extend(passages)
 
     ranked, query_terms = _bm25_rank(all_passages, query)
@@ -301,12 +294,20 @@ def retrieve_relevant_passages(
         if passage["score"] > 0
         and _is_evidence(passage["text"])
     ]
+    return ranked, len(all_passages), query_terms
 
+
+def select_passages(ranked, token_counter, max_tokens, max_passages, balance=True):
+    """Choose passages from a best-first list, within the token budget.
+
+    With balance, every source is represented and none takes most of the
+    space at first. "rank" in the result is what later trimming uses.
+    """
     selected = []
     selected_ids = set()
     used_by_source = {}
     source_ids = {passage["source_id"] for passage in ranked}
-    share = MAX_SOURCE_SHARE if len(source_ids) > 1 else 1
+    share = MAX_SOURCE_SHARE if balance and len(source_ids) > 1 else 1
 
     def count_for(source_id):
         return sum(item["source_id"] == source_id for item in selected)
@@ -315,7 +316,7 @@ def retrieve_relevant_passages(
         if passage["passage_id"] in selected_ids or len(selected) >= max_passages:
             return
         # The allowance covers the ID, section line and separators.
-        cost = token_counter(passage["heading"] + "\n" + passage["text"]) + 20
+        cost = token_counter(passage["section"] + "\n" + passage["text"]) + 25
         used = used_by_source.get(passage["source_id"], 0)
         if sum(used_by_source.values()) + cost > max_tokens:
             return
@@ -329,7 +330,8 @@ def retrieve_relevant_passages(
         selected.append({
             "passage_id": passage["passage_id"],
             "source_id": passage["source_id"],
-            "section": passage["heading"],
+            "section": passage["section"],
+            "page": passage.get("page"),
             "position": passage["position"],
             "total": passage["total"],
             "text": passage["text"],
@@ -340,7 +342,7 @@ def retrieve_relevant_passages(
     # Each source first gets its strongest passage, then the rest compete
     # under the per-source cap, then any unused space is open to all.
     seen_sources = set()
-    for passage in ranked:
+    for passage in ranked if balance else ():
         if passage["source_id"] not in seen_sources:
             seen_sources.add(passage["source_id"])
             try_add(passage, 1)
@@ -349,12 +351,20 @@ def retrieve_relevant_passages(
     for passage in ranked:
         try_add(passage, 1)
 
+    return selected
+
+
+def retrieve_relevant_passages(
+    sources, query, token_counter, max_tokens=4000, max_passages=16
+):
+    """Rank extracted sources and select passages from them."""
+    ranked, available, query_terms = rank_passages(sources, query)
+    selected = select_passages(ranked, token_counter, max_tokens, max_passages)
     return {
         "passages": selected,
         "summary": {
             "query_terms": query_terms,
-            "available_passages": len(all_passages),
-            "selected_passages": len(selected),
-            "selected_token_count": sum(used_by_source.values())
+            "available_passages": available,
+            "selected_passages": len(selected)
         }
     }
