@@ -92,6 +92,24 @@ class DocumentTests(unittest.TestCase):
             3: [(1, "The Plan for a Newspaper")]})
         self.assertEqual(documents._chapter_starts([["No contents"], ["here"]]), {})
 
+    def test_catalogues_are_left_out(self):
+        blocks = [("Titles by Wellred Books > Theory", None, LONG), ("Copyright page", None, LONG), ("One", None, LONG)]
+        self.assertEqual([p["section"] for p in documents.build_passages(blocks)], ["One"])
+
+    def test_writer_of_each_part(self):
+        def writers(*parts):
+            passages = [{"section": section, "text": text} for section, text in parts]
+            return [p["writer"] for p in documents.mark_writers(passages)]
+        self.assertEqual(
+            writers(("Introduction by Alan Woods > The State", "a"), ("1. The State > Paris Commune", "b")),
+            ["Alan Woods", ""])
+        self.assertEqual(writers(("Introduction > by Rob Sewell", "a"), ("Introduction > Clarity", "b")), ["Rob Sewell"] * 2)
+        self.assertEqual(writers(("Ideas > Alan Woods, 2013", "a"), ("Ideas > The State", "b")), ["Alan Woods, 2013"] * 2)
+        self.assertEqual(writers(("Preface", "a"), ("Preface", "into reality. Vincent R. Beaudoin May 2025")), ["Vincent R. Beaudoin, 2025"] * 2)
+        self.assertEqual(writers(("Introduction", "a"), ("Preface", "b"), ("", "Rob Sewell, May 2007")), [documents.UNKNOWN_WRITER, "", ""])
+        self.assertEqual(writers(("PostScript", "The Author Petrograd, December 1917"),), [""])
+        self.assertEqual(writers(("Where to Begin? — V. I. Lenin (1901)", "a"),), [""])
+
     def test_passage_over_a_page_break(self):
         passages = documents.build_passages([("A", "p. 4", LONG + "It"), ("A", "p. 5", "continued. " + LONG)])
         self.assertEqual(passages[0]["page"], "pp. 4–5")
@@ -126,6 +144,15 @@ class LibraryTests(unittest.TestCase):
         path.write_text(path.read_text().replace('author = "Karl Marx"', 'author = "Jane \\"J\\" Doe"'))
         self.assertNotIn("INDEXED", self.run_import())
         self.assertEqual(library.library_titles()[0][1]["author"], 'Jane "J" Doe')
+
+    def test_older_library_is_upgraded(self):
+        self.run_import()
+        db = library.connect()
+        db.execute("ALTER TABLE passages DROP COLUMN quotation")
+        db.execute("ALTER TABLE passages DROP COLUMN writer")
+        db.commit()
+        db.close()
+        self.assertEqual(library.search_library("Asbestos")[0][0]["quotation"], "")
 
     def test_reading_again_keeps_embeddings(self):
         self.run_import()

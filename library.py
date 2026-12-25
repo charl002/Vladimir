@@ -64,7 +64,8 @@ CREATE TABLE IF NOT EXISTS passages (
     id INTEGER PRIMARY KEY,
     document_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
     position INTEGER NOT NULL, section TEXT NOT NULL, page TEXT,
-    text TEXT NOT NULL, embedding BLOB
+    text TEXT NOT NULL, embedding BLOB, quotation TEXT NOT NULL DEFAULT '',
+    writer TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS passages_by_document ON passages(document_id, position);
 CREATE VIRTUAL TABLE IF NOT EXISTS passage_words USING fts5(
@@ -79,6 +80,9 @@ def connect():
     db.execute("PRAGMA foreign_keys = ON")
     db.execute("PRAGMA journal_mode = WAL")
     db.executescript(SCHEMA)
+    columns = {row[1] for row in db.execute("PRAGMA table_info(passages)")}
+    for column in {"quotation", "writer"} - columns:  # An older library.
+        db.execute(f"ALTER TABLE passages ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
     if not db.execute("SELECT 1 FROM state").fetchone():
         db.execute("INSERT INTO state VALUES (0)")
         db.commit()
@@ -222,10 +226,10 @@ def store_document(db, name, digest, document):
         (name, digest, model),
     ).lastrowid
     db.executemany(
-        "INSERT INTO passages (document_id, position, section, page, text, embedding) "
-        "VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO passages (document_id, position, section, page, text, quotation, writer, "
+        "embedding) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         [
-            (document_id, position, p["section"], p["page"], p["text"],
+            (document_id, position, p["section"], p["page"], p["text"], p["quotation"], p["writer"],
              embeddings.get((p["section"], p["text"])))
             for position, p in enumerate(document["passages"], start=1)
         ],
@@ -417,7 +421,8 @@ def search_library(query, mode="hybrid", limit=CANDIDATES):
             row[0]: row for row in db.execute(
                 "SELECT p.id, p.document_id, p.position, p.section, p.page, p.text, "
                 "d.path, d.metadata, "
-                "(SELECT COUNT(*) FROM passages x WHERE x.document_id = p.document_id) "
+                "(SELECT COUNT(*) FROM passages x WHERE x.document_id = p.document_id), "
+                "p.quotation, p.writer "
                 f"FROM passages p JOIN documents d ON d.id = p.document_id WHERE p.id IN ({marks})",
                 chosen)
         }
@@ -428,6 +433,7 @@ def search_library(query, mode="hybrid", limit=CANDIDATES):
         {
             "document_id": row[1], "position": row[2], "section": row[3], "page": row[4],
             "text": row[5], "path": row[6], "metadata": json.loads(row[7]), "total": row[8],
+            "quotation": row[9], "writer": row[10],
         }
         for row in (rows[passage_id] for passage_id in chosen)
     ]

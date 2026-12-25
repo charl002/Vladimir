@@ -103,6 +103,46 @@ def _split_long_text(text, max_chars):
     return pieces
 
 
+# Straight quotation marks open after a space and close before one.
+QUOTE_MARK = re.compile(
+    r"(?P<open>[“«]|(?<![^\s(\[—–-])\"(?=\S))"
+    r"|(?P<close>[”»]|(?<=\S)\"(?=[\s.,;:!?)\]—–-]|$))"
+)
+MAX_QUOTATION = 2500  # Longer than this, a closing mark was probably missed.
+INTRODUCTION = 160
+
+
+def mark_quotations(passages):
+    """Note which passages begin inside a quotation, and what introduced it.
+
+    Authors quote opponents at length. A passage cut from the middle of such
+    a quotation reads as if it were the author's own view. Passages must be
+    consecutive; each gets a "quotation" value, empty when it does not apply.
+    """
+    starts, whole = [], ""
+    for passage in passages:
+        starts.append(len(whole))
+        whole += passage["text"] + " "
+        passage["quotation"] = ""
+
+    opened = None
+    for mark in QUOTE_MARK.finditer(whole):
+        if mark.group("open"):
+            # A repeated opening mark continues the quotation in a new paragraph.
+            if opened is None or mark.start() - opened > MAX_QUOTATION:
+                opened = mark.start()
+        elif opened is not None:
+            if mark.start() - opened <= MAX_QUOTATION:
+                introduction = whole[max(0, opened - INTRODUCTION):opened].strip()
+                if opened > INTRODUCTION:
+                    introduction = "…" + introduction.partition(" ")[2]
+                for passage, start in zip(passages, starts):
+                    if opened < start < mark.start():
+                        passage["quotation"] = introduction or "(start of the text)"
+            opened = None
+    return passages
+
+
 def split_markdown_passages(content, title="", source_id="S1", max_chars=1400):
     """Convert Markdown into paragraph-sized passages with heading context."""
     if not isinstance(content, str) or not content.strip():
@@ -173,7 +213,7 @@ def split_markdown_passages(content, title="", source_id="S1", max_chars=1400):
                 "text": piece
             })
 
-    return passages
+    return mark_quotations(passages)
 
 
 def _bm25_rank(passages, query):
@@ -335,6 +375,8 @@ def select_passages(ranked, token_counter, max_tokens, max_passages, balance=Tru
             "position": passage["position"],
             "total": passage["total"],
             "text": passage["text"],
+            "quotation": passage.get("quotation", ""),
+            "writer": passage.get("writer", ""),
             "source_truncated": passage["source_truncated"],
             "rank": len(selected) + 1
         })

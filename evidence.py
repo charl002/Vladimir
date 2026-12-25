@@ -62,8 +62,8 @@ CONGRESS_TITLE = re.compile(
     re.IGNORECASE,
 )
 
-_NAME_WORD = r"(?:[A-ZÀ-ÖØ-Þ][\w’'\-]+|[A-Z]\.)"
-_NAME = rf"{_NAME_WORD}(?:\s+(?:(?:de|du|la|le|von|van)\s+)?{_NAME_WORD}){{1,3}}"
+NAME_WORD = r"(?:[A-ZÀ-ÖØ-Þ][\w’'\-]+|[A-Z]\.)"
+NAME = rf"{NAME_WORD}(?:\s+(?:(?:de|du|la|le|von|van)\s+)?{NAME_WORD}){{1,3}}"
 
 
 # =============================================
@@ -101,20 +101,20 @@ def identify_author(url, content):
     opening = _plain((content or "")[:2500])
 
     for line in [l.strip() for l in opening.splitlines() if l.strip()][:15]:
-        match = re.fullmatch(rf"(?:By|BY|Par|Author:|Auteur\s?:)\s+({_NAME})", line)
+        match = re.fullmatch(rf"(?:By|BY|Par|Author:|Auteur\s?:)\s+({NAME})", line)
         if match:
             return match.group(1), "byline"
 
     # An introduction naming this article's author. Mentions of a book or film
     # are skipped: those name the author of the work under review.
     match = re.search(
-        rf"\b(?:article|text|piece)\b([^.\n]{{0,200}}?)\bwritten by ({_NAME})",
+        rf"\b(?:article|text|piece)\b([^.\n]{{0,200}}?)\bwritten by ({NAME})",
         opening,
     )
     if match and not re.search(r"\b(?:book|film|novel|play)\b", match.group(1)):
         return match.group(2), "introduction"
 
-    match = re.search(rf"({_NAME}) of the [^.\n]{{0,60}}?editorial board", opening)
+    match = re.search(rf"({NAME}) of the [^.\n]{{0,60}}?editorial board", opening)
     if match:
         return match.group(1), "introduction"
 
@@ -249,9 +249,23 @@ def render_evidence(sources, passages):
                 lines.append("(passages omitted)")
             section = passage["section"] or "not identified"
             page = f" ({passage['page']})" if passage.get("page") else ""
-            lines.append(
-                f"\n[{passage['passage_id']}]{page} Section: {section}\n{passage['text']}"
-            )
+            lines.append(f"\n[{passage['passage_id']}]{page} Section: {section}")
+            if passage.get("writer"):
+                known = not passage["writer"].startswith("not stated")
+                lines.append(
+                    f"This part was written by: {passage['writer']}. " + (
+                        "Attribute it to that person, not to the author of the book."
+                        if known else "Attribute it to the section, not to a person."
+                    )
+                )
+            if passage.get("quotation"):
+                lines.append(
+                    "WARNING: this passage begins in the middle of a quotation, up to "
+                    "the closing quotation mark. Those words belong to the person quoted, "
+                    "whom the author may be refuting. It was introduced with: "
+                    f"{passage['quotation']}"
+                )
+            lines.append(passage["text"])
             previous = passage["position"]
         if previous < chosen[-1]["total"]:
             lines.append("(passages omitted)")
@@ -362,7 +376,9 @@ def unsupported_details(answer, sources, passages, prompt=""):
     The model can attach a valid ID to a detail recalled from memory. This
     catches the checkable part of that; it cannot judge a paraphrase.
     """
-    known = [prompt] + [f"{p['section']} {p['text']}" for p in passages]
+    known = [prompt] + [
+        f"{p['section']} {p.get('writer', '')} {p['text']}" for p in passages
+    ]
     known += [
         " ".join(
             str(source.get(key) or "")

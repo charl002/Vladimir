@@ -11,10 +11,11 @@ from xml.etree import ElementTree
 
 from pypdf import PdfReader
 
-from retrieval import _is_evidence, _split_long_text
+from evidence import NAME
+from retrieval import _is_evidence, _split_long_text, mark_quotations
 
 
-PARSER_VERSION = 2  # Raise this when changes here should re-read every book.
+PARSER_VERSION = 5  # Raise this when changes here should re-read every book.
 PASSAGE_CHARS = 1200
 MIN_CHARS_PER_PAGE = 40  # Below this average, a PDF is probably a scan.
 SUPPORTED = {".pdf", ".epub"}
@@ -62,10 +63,53 @@ def _page_range(first, last):
     return f"{prefix.replace('p.', 'pp.')} {start}–{last.rsplit(' ', 1)[1]}"
 
 
-# Lists of headings match almost any query without saying anything.
+# Contents pages, publishers' notices and catalogues are not evidence.
 CONTENTS = re.compile(
-    r"^(?:table of )?contents$|^table des mati[èe]res$|^sommaire$|^index$", re.IGNORECASE
+    r"^(?:table of )?contents$|^table des mati[èe]res$|^sommaire$|^index$"
+    r"|^copyright(?: page)?$|^(?:list of )?titles by ", re.IGNORECASE
 )
+
+
+MONTH = (
+    r"(?:January|February|March|April|May|June|July|August|September|October|November|"
+    r"December|janvier|février|mars|avril|mai|juin|juillet|août|septembre|octobre|"
+    r"novembre|décembre)"
+)
+WRITER_IN_HEADING = re.compile(
+    rf"(?:\b[Bb]y|\b[Pp]ar)\s+(?P<by>{NAME})$|^(?P<name>{NAME},\s*\d{{4}})$"
+)
+SIGN_OFF = re.compile(rf"({NAME}),?\s+(?:\d{{1,2}}\s+)?({MONTH}),?\s+(\d{{4}})\W*$")
+ADDED_PART = re.compile(
+    r"^(?:introduct\w+|foreword|afterword|appendix|avant-propos|postface|annexe)\b",
+    re.IGNORECASE,
+)
+UNKNOWN_WRITER = "not stated; possibly not the book's author"
+
+
+def mark_writers(passages):
+    """Record who wrote each part, when the book says so.
+
+    Editions of older works often open with a modern introduction, which must
+    not be attributed to the author on the cover.
+    """
+    parts = {}
+    for passage in passages:
+        parts.setdefault(passage["section"].split(" > ")[0], []).append(passage)
+
+    for part, members in parts.items():
+        writer = ""
+        headings = {h for p in members for h in p["section"].split(" > ")} if part else set()
+        found = [m for m in map(WRITER_IN_HEADING.search, sorted(headings)) if m]
+        signed = SIGN_OFF.search(members[-1]["text"]) if part else None
+        if len(found) == 1:
+            writer = found[0].group("by") or found[0].group("name")
+        elif not found and signed and not signed.group(1).startswith("The Author"):
+            writer = f"{signed.group(1)}, {signed.group(3)}"
+        elif ADDED_PART.match(part) and " — " not in part:
+            writer = UNKNOWN_WRITER
+        for passage in members:
+            passage["writer"] = writer
+    return passages
 
 
 def build_passages(blocks):
@@ -76,7 +120,7 @@ def build_passages(blocks):
     groups = []
     for section, page, text in blocks:
         text = _clean(text)
-        if not text or CONTENTS.match(section.rsplit(" > ", 1)[-1]):
+        if not text or any(CONTENTS.match(part) for part in section.split(" > ")):
             continue
         if not groups or groups[-1][0] != section:
             groups.append((section, []))
@@ -95,8 +139,6 @@ def build_passages(blocks):
         for piece in _split_long_text(whole, PASSAGE_CHARS):
             start = whole.index(piece, position)
             position = start + len(piece)
-            if not _is_evidence(piece):
-                continue
             first = pages[bisect.bisect_right(starts, start) - 1]
             last = pages[bisect.bisect_right(starts, position - 1) - 1]
             passages.append({
@@ -104,7 +146,9 @@ def build_passages(blocks):
                 "page": _page_range(first, last),
                 "text": piece,
             })
-    return passages
+    # Fragments are dropped only now, since they may open a quotation.
+    mark_writers(mark_quotations(passages))
+    return [p for p in passages if _is_evidence(p["text"])]
 
 
 # =============================================

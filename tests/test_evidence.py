@@ -1,7 +1,7 @@
 import unittest
 
 import evidence as ev
-from retrieval import retrieve_relevant_passages, split_markdown_passages
+from retrieval import mark_quotations, retrieve_relevant_passages, split_markdown_passages
 
 
 def source(source_id="S1", category=ev.INDIVIDUAL, title="A Title"):
@@ -107,6 +107,24 @@ class RetrievalTests(unittest.TestCase):
         self.assertNotIn("S1-P022", ids)
 
 
+    def test_passages_inside_a_quotation(self):
+        def marks(*texts):
+            passages = [{"text": text} for text in texts]
+            return [p["quotation"] for p in mark_quotations(passages)]
+        found = marks("Nadezhdin argues in full: “We cannot agree.", "Papers cannot organise.” This is wrong.", "We say so.")
+        self.assertEqual(found, ["", "Nadezhdin argues in full:", ""])
+        self.assertEqual(marks('He said: "one', 'two" and left', "end")[1:], ["He said:", ""])
+        self.assertEqual(marks("He said: “one", "“two paragraphs", "three” end")[1:], ["He said:", "He said:"])
+        self.assertEqual(marks("Never closed “here", "x" * 3000, "text” end"), ["", "", ""])
+        self.assertEqual(marks("the workers' “party”", "it's 5\" tall", "end"), ["", "", ""])
+
+    def test_quotation_is_explained_to_the_model(self):
+        quoted = {**passage(2, "Papers cannot organise.” Wrong."), "quotation": "Nadezhdin argues:"}
+        text = ev.render_evidence([source()], [passage(1), quoted])
+        self.assertEqual(text.count("WARNING"), 1)
+        self.assertIn("introduced with: Nadezhdin argues:", text)
+
+
 class RenderingTests(unittest.TestCase):
 
     def test_document_order_and_gaps(self):
@@ -115,6 +133,10 @@ class RenderingTests(unittest.TestCase):
         self.assertEqual(text.count("(passages omitted)"), 3)
         self.assertIn("not an official position", text)
 
+
+    def test_writer_of_an_introduction(self):
+        text = ev.render_evidence([source()], [{**passage(1), "writer": "Alan Woods"}])
+        self.assertIn("written by: Alan Woods", text)
 
     def test_unknown_author_is_not_a_person(self):
         text = ev.render_evidence([{**source(), "author": None}], [passage(1)])

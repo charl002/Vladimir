@@ -138,7 +138,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         metadata = {"title": "Capital", "author": "Karl Marx", "original_date": "1867",
                     "publication": "", "category": "Historical theoretical text", "url": ""}
         found = [{"document_id": 5, "position": n, "section": "Profit", "page": f"p. {n}", "total": 90,
-                  "text": f"Surplus value passage number {n} on unpaid labour.", "path": "capital.pdf",
+                  "text": f"Surplus value passage number {n} on unpaid labour.", "path": "capital.pdf", "quotation": "", "writer": "",
                   "metadata": metadata} for n in (12, 3)]
         with patch.object(bot, "library_titles", lambda: [("capital.pdf", metadata, 90)]), \
                 patch.object(bot, "library_covers", AsyncMock(return_value=False)), \
@@ -152,7 +152,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         metadata = {"title": "Capital", "author": "", "original_date": "", "publication": "",
                     "category": "Unclassified", "url": ""}
         found = [{"document_id": 1, "position": 1, "section": "", "page": None, "total": 1,
-                  "text": "Profit is unpaid labour.", "path": "c.epub", "metadata": metadata}]
+                  "text": "Profit is unpaid labour.", "path": "c.epub", "metadata": metadata, "quotation": "", "writer": ""}]
         with patch.object(bot, "library_titles", lambda: [("c.epub", metadata, 1)]), \
                 patch.object(bot, "search_library", lambda *a, **k: (found, 0.7)):
             _, _, passages = await self.ask("Where does profit come from?", completion("Labour [S1-P001]."))
