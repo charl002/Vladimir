@@ -38,6 +38,11 @@ STOP_WORDS = {
 
 TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
+# A short line that is entirely bold is a section heading on many sites.
+BOLD_HEADING_RE = re.compile(r"^(?:\*\*|__)([^*_]{3,120}?)(?:\*\*|__)$")
+
+MIN_PASSAGE_TERMS = 5      # Skips bylines and similar fragments when ranking.
+MAX_SOURCE_SHARE = 0.6     # Share of the budget one source may take at first.
 
 
 def _normalize(text):
@@ -70,6 +75,9 @@ def _split_long_text(text, max_chars):
         if not sentence:
             continue
         if len(sentence) > max_chars:
+            if current:
+                pieces.append(current)
+                current = ""
             words = sentence.split()
             word_piece = ""
             for word in words:
@@ -80,9 +88,6 @@ def _split_long_text(text, max_chars):
                 else:
                     word_piece = candidate
             if word_piece:
-                if current:
-                    pieces.append(current)
-                    current = ""
                 pieces.append(word_piece)
             continue
 
@@ -98,12 +103,53 @@ def _split_long_text(text, max_chars):
     return pieces
 
 
+# Straight quotation marks open after a space and close before one.
+QUOTE_MARK = re.compile(
+    r"(?P<open>[“«]|(?<![^\s(\[—–-])\"(?=\S))"
+    r"|(?P<close>[”»]|(?<=\S)\"(?=[\s.,;:!?)\]—–-]|$))"
+)
+MAX_QUOTATION = 2500  # Longer than this, a closing mark was probably missed.
+INTRODUCTION = 160
+
+
+def mark_quotations(passages):
+    """Note which passages begin inside a quotation, and what introduced it.
+
+    Authors quote opponents at length. A passage cut from the middle of such
+    a quotation reads as if it were the author's own view. Passages must be
+    consecutive; each gets a "quotation" value, empty when it does not apply.
+    """
+    starts, whole = [], ""
+    for passage in passages:
+        starts.append(len(whole))
+        whole += passage["text"] + " "
+        passage["quotation"] = ""
+
+    opened = None
+    for mark in QUOTE_MARK.finditer(whole):
+        if mark.group("open"):
+            # A repeated opening mark continues the quotation in a new paragraph.
+            if opened is None or mark.start() - opened > MAX_QUOTATION:
+                opened = mark.start()
+        elif opened is not None:
+            if mark.start() - opened <= MAX_QUOTATION:
+                introduction = whole[max(0, opened - INTRODUCTION):opened].strip()
+                if opened > INTRODUCTION:
+                    introduction = "…" + introduction.partition(" ")[2]
+                for passage, start in zip(passages, starts):
+                    if opened < start < mark.start():
+                        passage["quotation"] = introduction or "(start of the text)"
+            opened = None
+    return passages
+
+
 def split_markdown_passages(content, title="", source_id="S1", max_chars=1400):
     """Convert Markdown into paragraph-sized passages with heading context."""
     if not isinstance(content, str) or not content.strip():
         return []
 
     heading_stack = []
+    bold_heading = ""
     current_lines = []
     paragraphs = []
 
@@ -111,7 +157,9 @@ def split_markdown_passages(content, title="", source_id="S1", max_chars=1400):
         if current_lines:
             text = " ".join(line.strip() for line in current_lines).strip()
             if text:
-                heading = " > ".join(heading_stack)
+                heading = " > ".join(
+                    part for part in [*heading_stack, bold_heading] if part
+                )
                 paragraphs.append((heading, text))
             current_lines.clear()
 
@@ -130,6 +178,13 @@ def split_markdown_passages(content, title="", source_id="S1", max_chars=1400):
             while len(heading_stack) < level:
                 heading_stack.append("")
             heading_stack[level - 1] = heading_text
+            bold_heading = ""
+            continue
+
+        bold_match = BOLD_HEADING_RE.match(line)
+        if bold_match and not bold_match.group(1).rstrip().endswith((".", ",", ";")):
+            flush_paragraph()
+            bold_heading = bold_match.group(1).strip()
             continue
 
         # Remove Markdown image syntax; retain link text.
@@ -158,12 +213,12 @@ def split_markdown_passages(content, title="", source_id="S1", max_chars=1400):
                 "text": piece
             })
 
-    return passages
+    return mark_quotations(passages)
 
 
 def _bm25_rank(passages, query):
     """Return passages ranked with a compact BM25 implementation."""
-    query_terms = _tokens(query)
+    query_terms = list(dict.fromkeys(_tokens(query)))
     if not query_terms or not passages:
         return [], query_terms
 
@@ -178,9 +233,10 @@ def _bm25_rank(passages, query):
         heading_terms = _tokens(passage.get("heading", ""))
         body_terms = _tokens(passage.get("text", ""))
 
-        # Repeat title and heading tokens to give structural context
-        # additional weight in the BM25 document representation.
-        combined = title_terms * 2 + heading_terms * 3 + body_terms
+        # Heading tokens are repeated for extra weight. Title tokens are left
+        # out: every passage shares them, which would make the title's words,
+        # often the query's key terms, look worthless. They only add a bonus.
+        combined = heading_terms * 3 + body_terms
         document_tokens.append(combined)
         document_counters.append(Counter(combined))
         document_lengths.append(len(combined))
@@ -198,7 +254,7 @@ def _bm25_rank(passages, query):
         document_frequency.update(set(terms))
 
     k1 = 1.5
-    b = 0.75
+    b = 0.4  # Mild, so footnotes do not outrank full paragraphs.
     ranked = []
 
     query_phrase = " ".join(query_terms[:4]) if len(query_terms) >= 2 else ""
@@ -244,131 +300,113 @@ def _bm25_rank(passages, query):
     return ranked, query_terms
 
 
-def retrieve_relevant_passages(
-    sources,
-    query,
-    token_counter,
-    max_tokens=1900,
-    max_passages=10,
-    max_chars_per_passage=1400
-):
-    """Select query-relevant passages across extracted sources.
+def _is_evidence(text):
+    """Exclude bylines, fragments and navigation tables."""
+    if text.count("|") > len(text.split()) / 4:
+        return False
+    return len(_tokens(text)) >= MIN_PASSAGE_TERMS
 
-    The complete extracted article text stays in Python while BM25 ranks it.
-    Only selected passages are returned to the language model.
+
+def rank_passages(sources, query, max_chars_per_passage=1400):
+    """Split extracted sources into passages and rank them with BM25.
+
+    Returns (ranked passages, number of passages, query terms).
     """
     all_passages = []
-    source_passage_counts = {}
 
-    for source_index, source in enumerate(sources, start=1):
-        source_id = source.get("source_id") or f"S{source_index}"
+    for source in sources:
         passages = split_markdown_passages(
             source.get("content", ""),
             title=source.get("title", "Untitled"),
-            source_id=source_id,
+            source_id=source["source_id"],
             max_chars=max_chars_per_passage
         )
-        source_passage_counts[source_id] = len(passages)
+        for position, passage in enumerate(passages, start=1):
+            passage["position"] = position
+            passage["total"] = len(passages)
+            passage["source_truncated"] = bool(source.get("truncated"))
+            passage["section"] = passage["heading"]
         all_passages.extend(passages)
 
     ranked, query_terms = _bm25_rank(all_passages, query)
+    ranked = [
+        passage for passage in ranked
+        if passage["score"] > 0
+        and _is_evidence(passage["text"])
+    ]
+    return ranked, len(all_passages), query_terms
 
+
+def select_passages(ranked, token_counter, max_tokens, max_passages, balance=True):
+    """Choose passages from a best-first list, within the token budget.
+
+    With balance, every source is represented and none takes most of the
+    space at first. "rank" in the result is what later trimming uses.
+    """
     selected = []
     selected_ids = set()
-    used_tokens = 0
+    used_by_source = {}
+    source_ids = {passage["source_id"] for passage in ranked}
+    share = MAX_SOURCE_SHARE if balance and len(source_ids) > 1 else 1
 
-    def render(passage):
-        heading = passage.get("heading") or "No section heading detected"
-        return (
-            f"[{passage['passage_id']}] Section: {heading}\n"
-            f"{passage['text']}"
-        )
+    def count_for(source_id):
+        return sum(item["source_id"] == source_id for item in selected)
 
-    def try_add(passage):
-        nonlocal used_tokens
+    def try_add(passage, share):
+        if passage["passage_id"] in selected_ids or len(selected) >= max_passages:
+            return
+        # The allowance covers the ID, section line and separators.
+        cost = token_counter(passage["section"] + "\n" + passage["text"]) + 25
+        used = used_by_source.get(passage["source_id"], 0)
+        if sum(used_by_source.values()) + cost > max_tokens:
+            return
+        if (
+            used + cost > max_tokens * share
+            or count_for(passage["source_id"]) + 1 > max_passages * share
+        ):
+            return
+        selected_ids.add(passage["passage_id"])
+        used_by_source[passage["source_id"]] = used + cost
+        selected.append({
+            "passage_id": passage["passage_id"],
+            "source_id": passage["source_id"],
+            "section": passage["section"],
+            "page": passage.get("page"),
+            "position": passage["position"],
+            "total": passage["total"],
+            "text": passage["text"],
+            "quotation": passage.get("quotation", ""),
+            "writer": passage.get("writer", ""),
+            "source_truncated": passage["source_truncated"],
+            "rank": len(selected) + 1
+        })
 
-        passage_id = passage["passage_id"]
-        if passage_id in selected_ids or len(selected) >= max_passages:
-            return False
-
-        rendered = render(passage)
-        cost = token_counter(rendered)
-        if used_tokens + cost > max_tokens:
-            return False
-
-        selected.append({**passage, "rendered": rendered})
-        selected_ids.add(passage_id)
-        used_tokens += cost
-        return True
-
-    # Ensure each extracted source gets its strongest matching passage
-    # before filling the remaining budget with globally ranked passages.
-    source_order = []
-    for source in sources:
-        source_id = source.get("source_id")
-        if source_id and source_id not in source_order:
-            source_order.append(source_id)
-
-    for source_id in source_order:
-        best_for_source = next(
-            (
-                passage for passage in ranked
-                if passage["source_id"] == source_id and passage["score"] > 0
-            ),
-            None
-        )
-        if best_for_source:
-            try_add(best_for_source)
-
+    # Each source first gets its strongest passage, then the rest compete
+    # under the per-source cap, then any unused space is open to all.
+    seen_sources = set()
+    for passage in ranked if balance else ():
+        if passage["source_id"] not in seen_sources:
+            seen_sources.add(passage["source_id"])
+            try_add(passage, 1)
     for passage in ranked:
-        if len(selected) >= max_passages:
-            break
-        if passage["score"] <= 0:
-            continue
-        try_add(passage)
+        try_add(passage, share)
+    for passage in ranked:
+        try_add(passage, 1)
 
-    selected_by_source = {}
-    for passage in selected:
-        selected_by_source.setdefault(passage["source_id"], []).append(passage)
+    return selected
 
-    output_sources = []
-    for source in sources:
-        output = dict(source)
-        source_id = output.get("source_id") or "S?"
-        chosen = selected_by_source.get(source_id, [])
 
-        # Passage order is relevance order within each source.
-        output["content"] = "\n\n---\n\n".join(
-            passage["rendered"] for passage in chosen
-        )
-        output["passage_ids"] = [
-            passage["passage_id"] for passage in chosen
-        ]
-        output["total_passages"] = source_passage_counts.get(source_id, 0)
-        output["selected_passage_count"] = len(chosen)
-        output["retrieval_method"] = "BM25"
-        output["retrieval_query"] = query
-        output["retrieval_note"] = (
-            "Passages were ranked against the user's research question. "
-            "Only the selected passages are included here; the original "
-            "extracted article may contain additional material."
-        )
-        output_sources.append(output)
-
-    summary = {
-        "method": "BM25 lexical retrieval",
-        "query_terms": query_terms,
-        "available_passages": len(all_passages),
-        "selected_passages": len(selected),
-        "selected_token_count": used_tokens,
-        "max_token_budget": max_tokens,
-        "note": (
-            "BM25 prioritizes shared words and headings. It may miss "
-            "conceptually related passages that use different terminology."
-        )
-    }
-
+def retrieve_relevant_passages(
+    sources, query, token_counter, max_tokens=4000, max_passages=16
+):
+    """Rank extracted sources and select passages from them."""
+    ranked, available, query_terms = rank_passages(sources, query)
+    selected = select_passages(ranked, token_counter, max_tokens, max_passages)
     return {
-        "sources": output_sources,
-        "summary": summary
+        "passages": selected,
+        "summary": {
+            "query_terms": query_terms,
+            "available_passages": available,
+            "selected_passages": len(selected)
+        }
     }

@@ -16,7 +16,9 @@ TAVILY_EXTRACT_URL = "https://api.tavily.com/extract"
 
 MAX_RESULTS = 5
 MAX_SNIPPET_LENGTH = 1200
-MAX_WEBPAGE_CHARS = 40000
+# Pages stay in Python for local ranking, so this only guards against
+# pathological pages; it is not a model context limit.
+MAX_WEBPAGE_CHARS = 1_000_000
 
 API_TIMEOUT = 45.0
 
@@ -445,12 +447,6 @@ async def read_webpage(url):
     truncated = original_length > MAX_WEBPAGE_CHARS
 
     content = raw_content[:MAX_WEBPAGE_CHARS]
-
-    if truncated:
-        content += (
-            "\n\n[Content truncated by Vladimir to fit "
-            "the model's context window.]"
-        )
 
     print(
         f"[TAVILY] Extraction successful. "
