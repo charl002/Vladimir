@@ -130,7 +130,7 @@ def identify_original_date(url, content):
     if match:
         # Archive pages run several notes together on one line.
         date = re.split(
-            r";|\s*\b(?:Source|Transcri\w+|Online Version|Translat\w+)\b",
+            r";|\s*(?:©|\bCopyright\b)|\s*\b(?:Source|Transcri\w+|Online Version|Translat\w+)\b",
             match.group(1),
         )[0].strip(" .,")
         if date:
@@ -214,6 +214,13 @@ def category_label(source):
 # EVIDENCE GIVEN TO THE MODEL
 # =============================================
 
+UNKNOWN_AUTHOR = (
+    "not identified. This may be a collection: where a Section names an author, "
+    "attribute the passage to them; otherwise refer to the book by its title, and "
+    "never speculate about its author"
+)
+
+
 def render_evidence(sources, passages):
     """Render passages by source, in document order, with gaps marked."""
     blocks = []
@@ -228,7 +235,7 @@ def render_evidence(sources, passages):
         lines = [
             f"=== SOURCE {source['source_id']} ===",
             f"Title: {source['title']}",
-            f"Author: {source['author'] or 'not identified'}",
+            f"Author: {source['author'] or UNKNOWN_AUTHOR}",
             f"Publication: {source['publication']}",
             f"Date: {date_label(source)}",
             f"Category: {category_label(source)}",

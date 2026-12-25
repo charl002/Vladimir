@@ -116,6 +116,15 @@ class RenderingTests(unittest.TestCase):
         self.assertIn("not an official position", text)
 
 
+    def test_unknown_author_is_not_a_person(self):
+        text = ev.render_evidence([{**source(), "author": None}], [passage(1)])
+        self.assertIn("never speculate about its author", text)
+
+    def test_original_date_stops_at_copyright(self):
+        text = "First published: 1902 Copyright © Wellred Books, All rights reserved"
+        self.assertEqual(ev.identify_original_date("", text), "1902")
+
+
 class CitationTests(unittest.TestCase):
 
     TEXT = "The struggle wasn’t led by the *workers* themselves, but by others."

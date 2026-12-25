@@ -21,7 +21,7 @@ import httpx
 import numpy as np
 from dotenv import load_dotenv
 
-from documents import SUPPORTED, DocumentError, read_document
+from documents import PARSER_VERSION, SUPPORTED, DocumentError, read_document
 from evidence import (
     ACADEMIC, CONGRESS, HISTORICAL, INDIVIDUAL, ORGANIZATIONAL, PROGRAMME,
     UNCLASSIFIED, identify_original_date,
@@ -158,7 +158,8 @@ def load_metadata():
 
 def detect_metadata(document):
     opening = "\n".join(p["text"] for p in document["passages"][:3])
-    classic = CLASSIC_AUTHORS.search(document["author"] or "")
+    authors = re.split(r",| and | et |&", document["author"] or "")
+    classic = all(CLASSIC_AUTHORS.search(author) for author in authors)
     return {
         "title": document["title"],
         "author": document["author"] or "",
@@ -187,7 +188,7 @@ def append_metadata(name, entry, file_date):
 
 def _digest(path):
     with path.open("rb") as file:
-        return hashlib.file_digest(file, "sha256").hexdigest()
+        return f"{PARSER_VERSION}:{hashlib.file_digest(file, 'sha256').hexdigest()}"
 
 
 def _parse(path):
@@ -205,16 +206,27 @@ def delete_document(db, document_id):
 
 
 def store_document(db, name, digest, document):
-    old = db.execute("SELECT id FROM documents WHERE path = ?", (name,)).fetchone()
+    old = db.execute(
+        "SELECT id, embedding_model FROM documents WHERE path = ?", (name,)).fetchone()
+    model, embeddings = None, {}
     if old:
+        # Embedding is slow, so passages that did not change keep theirs.
+        model = old[1]
+        embeddings = {
+            (section, text): embedding for section, text, embedding in db.execute(
+                "SELECT section, text, embedding FROM passages WHERE document_id = ?", (old[0],))
+        }
         delete_document(db, old[0])
     document_id = db.execute(
-        "INSERT INTO documents (path, sha256, metadata) VALUES (?, ?, '{}')", (name, digest)
+        "INSERT INTO documents (path, sha256, metadata, embedding_model) VALUES (?, ?, '{}', ?)",
+        (name, digest, model),
     ).lastrowid
     db.executemany(
-        "INSERT INTO passages (document_id, position, section, page, text) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO passages (document_id, position, section, page, text, embedding) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
         [
-            (document_id, position, p["section"], p["page"], p["text"])
+            (document_id, position, p["section"], p["page"], p["text"],
+             embeddings.get((p["section"], p["text"])))
             for position, p in enumerate(document["passages"], start=1)
         ],
     )
@@ -273,6 +285,7 @@ def import_library(prune=False, report=print):
                 )
 
     titles = {}
+    server_down = False
     for document_id, name, stored, model in db.execute(
         "SELECT id, path, metadata, embedding_model FROM documents ORDER BY path"
     ).fetchall():
@@ -300,15 +313,24 @@ def import_library(prune=False, report=print):
         missing = db.execute(
             "SELECT COUNT(*) FROM passages WHERE document_id = ? AND embedding IS NULL",
             (document_id,)).fetchone()[0]
-        if missing or model != EMBEDDING_MODEL:
+        if (missing or model != EMBEDDING_MODEL) and not server_down:
             report(f"EMBEDDING {name} (roughly 7 passages a second)...")
             try:
                 embed_document(db, document_id, metadata["title"], model)
+            except httpx.ConnectError:
+                server_down = True
             except (httpx.HTTPError, KeyError, ValueError) as error:
                 report(
                     f"WARNING  {name} is searchable by keyword only: LM Studio did not "
                     f"provide embeddings ({type(error).__name__}). Import again later."
                 )
+
+    if server_down:
+        report(
+            "WARNING  LM Studio's server is not running, so books are searchable by "
+            "keyword only. Start it with:  ~/.lmstudio/bin/lms server start\n"
+            "         Then run this import again to finish."
+        )
 
     with db:
         db.execute("UPDATE state SET revision = revision + 1")

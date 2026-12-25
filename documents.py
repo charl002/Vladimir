@@ -14,6 +14,7 @@ from pypdf import PdfReader
 from retrieval import _is_evidence, _split_long_text
 
 
+PARSER_VERSION = 2  # Raise this when changes here should re-read every book.
 PASSAGE_CHARS = 1200
 MIN_CHARS_PER_PAGE = 40  # Below this average, a PDF is probably a scan.
 SUPPORTED = {".pdf", ".epub"}
@@ -36,8 +37,14 @@ def read_document(path):
 
     if not passages:
         raise DocumentError("contains no readable text")
-    metadata["title"] = metadata.get("title") or path.stem.replace("_", " ").replace("-", " ")
+    metadata["title"] = metadata.get("title") or _title_from_name(path.stem)
     return {**metadata, "passages": passages}
+
+
+def _title_from_name(name):
+    # Book tools often add the author, or "Unknown", after a dash.
+    name = re.sub(r"\s+-\s+Unknown$", "", name, flags=re.IGNORECASE)
+    return re.sub(r"[\s_-]+", " ", name).strip()
 
 
 def _clean(text):
@@ -165,6 +172,69 @@ def _outline_entries(reader):
     return sorted(entries, key=lambda entry: entry[0])
 
 
+CONTENTS_LINE = re.compile(r"^(.*?)\s*\.{4,}\s*(?:\d+|[ivxlc]+)$", re.IGNORECASE)
+
+
+def _letters(text):
+    return re.sub(r"[\W_]+", "", text).casefold()
+
+
+def _printed_contents(pages):
+    """Return (index of the last contents page, chapter titles)."""
+    last, titles = -1, []
+    for index, lines in enumerate(pages[:15]):
+        if sum(bool(CONTENTS_LINE.match(line.strip())) for line in lines) < 2:
+            continue
+        last, pending = index, ""
+        for line in map(_clean, lines):
+            match = CONTENTS_LINE.match(line)
+            if match:
+                titles.append(_clean(f"{pending} {match.group(1)}"))
+                pending = ""
+            elif CONTENTS.match(line):
+                pending = ""  # Discards the running header above it too.
+            else:
+                pending = f"{pending} {line}"  # A title over two lines.
+    return last, titles
+
+
+def _attribution(lines):
+    """Return a chapter's "V. I. Lenin (1901)" line, if it starts with one."""
+    taken = []
+    for line in map(_clean, lines[:3]):
+        if len(line) > 70:
+            break
+        taken.append(line)
+        if re.search(r"\(1[5-9]\d\d\)$|\(20\d\d\)$", line):
+            return " ".join(taken)
+    return ""
+
+
+def _chapter_starts(pages):
+    """Locate printed chapter titles: {page index: [(line index, section)]}."""
+    contents_page, titles = _printed_contents(pages)
+    starts = {}
+    page, line = contents_page + 1, 0
+    for title in titles:
+        wanted = _letters(title)
+        found = next((
+            (p, i, i + size)
+            for p in range(page, len(pages))
+            for i in range(line if p == page else 0, len(pages[p]))
+            for size in range(1, 5)
+            if wanted and _letters("".join(pages[p][i:i + size])) == wanted
+        ), None)
+        if found:
+            page, first, line = found
+            attribution = _attribution(pages[page][line:])
+            starts.setdefault(page, []).append(
+                (first, f"{title} — {attribution}" if attribution else title))
+    if starts:
+        for index in range(contents_page + 1):
+            starts.setdefault(index, []).insert(0, (0, "Contents" if index == contents_page else ""))
+    return starts
+
+
 def _page_name(index, label):
     # A label that differs from the position is the book's printed number.
     return f"p. {label}" if label != str(index + 1) else f"PDF p. {label}"
@@ -187,9 +257,20 @@ def _read_pdf(path):
     outline = _outline_entries(reader)
     labels = reader.page_labels
 
+    chapters = _chapter_starts(pages)
+    if sum(map(len, chapters.values())) <= len(outline):
+        chapters = {}  # The bookmarks are at least as detailed.
+
     blocks = []
     section = ""
     for index, lines in enumerate(pages):
+        if chapters:
+            page, start = _page_name(index, labels[index]), 0
+            for line, name in chapters.get(index, []):
+                blocks.append((section, page, _join_lines(lines[start:line], vocabulary)))
+                section, start = name, line
+            blocks.append((section, page, _join_lines(lines[start:], vocabulary)))
+            continue
         text = _join_lines(lines, vocabulary)
         page = _page_name(index, labels[index])
         start = 0

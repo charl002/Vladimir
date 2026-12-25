@@ -55,6 +55,10 @@ class DocumentTests(unittest.TestCase):
         passages = documents.read_document(self.path)["passages"]
         self.assertEqual([p["section"] for p in passages], ["First", "Second"])
 
+    def test_title_from_file_name(self):
+        self.assertEqual(documents._title_from_name("Fight_to free - Unknown"), "Fight to free")
+        self.assertEqual(documents._title_from_name("What-is to be done"), "What is to be done")
+
     def test_drm_is_explained(self):
         make_epub(self.path, ["<p>x</p>"], encryption='<x URI="O/c0.xhtml"/>')
         with self.assertRaisesRegex(documents.DocumentError, "DRM"):
@@ -75,6 +79,18 @@ class DocumentTests(unittest.TestCase):
         self.assertIn("body text", cleaned[7])
         self.assertEqual(documents._join_lines(["the revolu-", "tion of working-", "class"], {"revolution"}),
                          "the revolution of working-class")
+
+    def test_chapters_from_a_printed_contents_page(self):
+        pages = [
+            ["My Book", "CONTENTS", "Where to Begin?........3", "The Plan for a", "Newspaper.....4"],
+            ["Where to begin? is a question."],
+            ["WHERE TO BEGIN?", "V. I. Lenin (1901)", "Body text."],
+            ["end of it", "THE PLAN FOR A", "NEWSPAPER", "More body text."],
+        ]
+        self.assertEqual(documents._chapter_starts(pages), {
+            0: [(0, "Contents")], 2: [(0, "Where to Begin? — V. I. Lenin (1901)")],
+            3: [(1, "The Plan for a Newspaper")]})
+        self.assertEqual(documents._chapter_starts([["No contents"], ["here"]]), {})
 
     def test_passage_over_a_page_break(self):
         passages = documents.build_passages([("A", "p. 4", LONG + "It"), ("A", "p. 5", "continued. " + LONG)])
@@ -111,6 +127,14 @@ class LibraryTests(unittest.TestCase):
         self.assertNotIn("INDEXED", self.run_import())
         self.assertEqual(library.library_titles()[0][1]["author"], 'Jane "J" Doe')
 
+    def test_reading_again_keeps_embeddings(self):
+        self.run_import()
+        with patch.object(library, "PARSER_VERSION", 99):
+            report = self.run_import()
+        self.assertIn("INDEXED", report)
+        self.assertNotIn("EMBEDDING", report)
+        self.assertIsNotNone(library.search_library("Asbestos")[1])
+
     def test_search_by_word_and_by_meaning(self):
         self.run_import()
         self.assertEqual(library.search_library("Asbestos", "keyword")[0][0]["section"], "Strikes")
@@ -121,7 +145,9 @@ class LibraryTests(unittest.TestCase):
         def offline(texts, kind):
             raise httpx.ConnectError("offline")
         with patch.object(library, "embed", offline):
-            self.assertIn("keyword only", self.run_import())
+            report = self.run_import()
+            self.assertEqual(report.count("keyword only"), 1)
+            self.assertIn("lms server start", report)
             passages, similarity = library.search_library("Asbestos")
         self.assertEqual((passages[0]["section"], similarity), ("Strikes", None))
         self.run_import()
@@ -134,6 +160,13 @@ class LibraryTests(unittest.TestCase):
         self.assertTrue(library.search_library("Asbestos")[0])
         self.run_import(prune=True)
         self.assertEqual(library.search_library("Asbestos")[0], [])
+
+    def test_mixed_authors_are_not_called_historical(self):
+        def category(author):
+            return library.detect_metadata({"title": "T", "author": author, "passages": []})["category"]
+        self.assertEqual(category("Karl Marx and Friedrich Engels"), "Historical theoretical text")
+        self.assertEqual(category("Alan Woods, Karl Marx"), "Unclassified")
+        self.assertEqual(category(None), "Unclassified")
 
     def test_bad_file_does_not_stop_the_rest(self):
         (library.LIBRARY_DIR / "bad.pdf").write_bytes(b"x")
